@@ -1,0 +1,11 @@
+[package]
+name = "welkin-sandbox"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+welkin-core = { path = "../welkin-core" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

@@ -1,0 +1,14 @@
+[package]
+name = "welkin-orchestrator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+welkin-core = { path = "../welkin-core" }
+welkin-lit = { path = "../welkin-lit" }
+welkin-sandbox = { path = "../welkin-sandbox" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+anyhow = { workspace = true }

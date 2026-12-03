@@ -1,0 +1,12 @@
+[package]
+name = "welkin-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+welkin-core = { path = "../welkin-core" }
+welkin-orchestrator = { path = "../welkin-orchestrator" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
