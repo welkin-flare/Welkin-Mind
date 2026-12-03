@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Welkin-Mind Workbench</title>
+  <script src="https://tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+  <div class="max-w-7xl mx-auto p-6 space-y-6">
+    <!-- 顶部栏 -->
+    <header class="flex items-center justify-between border-b border-slate-800 pb-4">
+      <div>
+        <h1 class="text-2xl font-bold text-sky-400">Welkin-Mind Workbench</h1>
+        <p class="text-xs text-slate-400">可审计自主科研智能体工作台 · Rust Orchestrator + Qwen2.5 + WelkinCatch + Sandbox</p>
+      </div>
+      <div id="ledger-badge" class="px-3 py-1 rounded-full text-xs bg-emerald-950 text-emerald-400 border border-emerald-700">
+        SHA-256 账本校验: 就绪
+      </div>
+    </header>
+
+    <!-- 新建课题输入区 -->
+    <section class="bg-slate-900 p-4 rounded-xl border border-slate-800 flex gap-3">
+      <input id="prompt-input" type="text"
+        value="对比小参数语言模型与大模型在科研文献信息提取中的准确率与延迟差异"
+        class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-4 py-2 text-sm focus:outline-none focus:border-sky-500"
+        placeholder="输入你的研究课题 Prompt（支持自动解析 papers/ 目录下的本地 PDF）..." />
+      <button onclick="startResearch()" class="bg-sky-600 hover:bg-sky-500 px-5 py-2 rounded-lg text-sm font-medium transition">
+        启动研究任务
+      </button>
+    </section>
+
+    <!-- Human-in-Loop 审批门控横幅 -->
+    <section id="approval-banner" class="hidden bg-amber-950/70 border border-amber-500/60 p-4 rounded-xl flex items-center justify-between">
+      <div>
+        <span class="text-xs font-bold uppercase tracking-wider text-amber-400">Human-in-Loop 人工审批门控</span>
+        <p id="approval-reason" class="text-sm text-amber-100 mt-1"></p>
+      </div>
+      <button onclick="approveTask()" class="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-5 py-2 rounded-lg text-sm transition">
+        批准并继续执行
+      </button>
+    </section>
+    <!-- 主工作区网格 -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <!-- 左侧：任务拆解与预算监控 -->
+      <div class="space-y-4">
+        <div class="bg-slate-900 p-4 rounded-xl border border-slate-800">
+          <h2 class="text-sm font-semibold text-slate-300 mb-2">资源预算监控 (Budget Guard)</h2>
+          <div id="budget-info" class="text-xs text-slate-400 space-y-1">等待任务启动...</div>
+        </div>
+        <div class="bg-slate-900 p-4 rounded-xl border border-slate-800">
+          <h2 class="text-sm font-semibold text-slate-300 mb-3">Planner 任务执行流</h2>
+          <div id="plan-list" class="space-y-2 text-xs text-slate-400">暂无任务</div>
+        </div>
+      </div>
+
+      <!-- 中间：沙盒图表与 LaTeX 报告预览 -->
+      <div class="space-y-4">
+        <div class="bg-slate-900 p-4 rounded-xl border border-slate-800">
+          <h2 class="text-sm font-semibold text-slate-300 mb-2">WelkinSandbox 实验图表产物</h2>
+          <div id="artifact-box" class="text-xs text-slate-500">运行至沙盒阶段后自动渲染图表...</div>
+        </div>
+        <div class="bg-slate-900 p-4 rounded-xl border border-slate-800">
+          <h2 class="text-sm font-semibold text-slate-300 mb-2">LaTeX 科研报告源码预览 (report.tex)</h2>
+          <pre id="latex-box" class="bg-slate-950 p-3 rounded-lg text-xs text-emerald-300 overflow-x-auto max-h-64 whitespace-pre-wrap">等待全部步骤完成后自动生成...</pre>
+        </div>
+      </div>
+
+      <!-- 右侧：不可篡改 Trace 账本时间线 -->
+      <div class="bg-slate-900 p-4 rounded-xl border border-slate-800 flex flex-col">
+        <h2 class="text-sm font-semibold text-slate-300 mb-3">SHA-256 不可篡改 Trace 账本回放</h2>
+        <div id="trace-list" class="space-y-2 overflow-y-auto max-h-[540px] text-xs font-mono"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let pollTimer = null;
+
+    async function startResearch() {
+      const prompt = document.getElementById('prompt-input').value.trim();
+      if (!prompt) return;
+      await fetch('/api/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt })
+      });
+      if (!pollTimer) pollTimer = setInterval(fetchStatus, 1200);
+      fetchStatus();
+    }
+
+    async function approveTask() {
+      await fetch('/api/approve', { method: 'POST' });
+      fetchStatus();
+    }
+
+    async function fetchStatus() {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+      if (!data.state) return;
+
+      const st = data.state;
+      // 1. 审批横幅
+      const banner = document.getElementById('approval-banner');
+      if (data.paused_reason) {
+        banner.classList.remove('hidden');
+        document.getElementById('approval-reason').innerText = data.paused_reason;
+      } else {
+        banner.classList.add('hidden');
+      }
+
+      // 2. 账本完整性徽章
+      const badge = document.getElementById('ledger-badge');
+      badge.innerText = data.ledger_valid
+        ? `SHA-256 账本校验: 通过 (${st.trace_ledger.length} 条)`
+        : '警告: 账本哈希链异常!';
+
+      // 3. 预算信息
+      document.getElementById('budget-info').innerHTML = `
+        <div>迭代步数: <span class="text-sky-400">${st.budget.current_step} / ${st.budget.max_steps}</span></div>
+        <div>Token 消耗: <span class="text-sky-400">${st.budget.used_tokens} / ${st.budget.max_tokens}</span></div>
+      `;
+
+      // 4. 任务列表
+      document.getElementById('plan-list').innerHTML = st.plan.map(t => `
+        <div class="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="flex justify-between font-bold text-slate-200">
+            <span>[${t.id}] ${t.worker}</span>
+            <span class="text-sky-400">${t.status.state}</span>
+          </div>
+          <p class="mt-1 text-slate-400">${t.description}</p>
+        </div>
+      `).join('') || 'Planner 正在拆解任务...';
+
+      // 5. 沙盒图表产物
+      const png = (st.artifacts || []).find(a => a.endsWith('.png'));
+      if (png) {
+        const cleanUrl = '/' + png.replace(/\\/g, '/');
+        document.getElementById('artifact-box').innerHTML = `<img src="${cleanUrl}?t=${Date.now()}" class="rounded-lg border border-slate-700 w-full" />`;
+      }
+
+      // 6. LaTeX 源码预览
+      if (data.latex_report) {
+        document.getElementById('latex-box').innerText = data.latex_report;
+      }
+
+      // 7. Trace 时间线
+      document.getElementById('trace-list').innerHTML = [...st.trace_ledger].reverse().map(e => `
+        <div class="p-2 rounded bg-slate-950 border border-slate-800">
+          <div class="flex justify-between text-sky-400">
+            <span>#${e.seq} ${e.event_type}</span>
+            <span class="text-slate-500">${e.hash.slice(0, 10)}...</span>
+          </div>
+          <div class="text-slate-400 mt-1 break-all">${JSON.stringify(e.payload).slice(0, 140)}</div>
+        </div>
+      `).join('');
+    }
+  </script>
+</body>
+</html>
+    <div class="grid">
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <div class="card">
+          <h2>资源预算监控 (Budget Guard)</h2>
+          <div id="budget-info" style="font-size:12px;color:#94a3b8;line-height:1.8;">等待任务启动...</div>
+        </div>
+        <div class="card">
+          <h2>Planner 任务执行流</h2>
+          <div id="plan-list" style="font-size:12px;color:#94a3b8;">暂无任务</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <div class="card">
+          <h2>WelkinSandbox 实验图表产物</h2>
+          <div id="artifact-box" style="font-size:12px;color:#64748b;">运行至沙盒阶段后自动渲染图表...</div>
+        </div>
+        <div class="card">
+          <h2>LaTeX 科研报告源码预览 (report.tex)</h2>
+          <pre id="latex-box">等待全部步骤完成后自动生成...</pre>
+        </div>
+      </div>
+      <div class="card">
+        <h2>SHA-256 不可篡改 Trace 账本回放</h2>
+        <div id="trace-list" class="trace-scroll"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    let pollTimer = null;
+    async function startResearch() {
+      const prompt = document.getElementById('prompt-input').value.trim();
+      if (!prompt) return;
+      await fetch('/api/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }) });
+      if (!pollTimer) pollTimer = setInterval(fetchStatus, 1200);
+      fetchStatus();
+    }
+    async function approveTask() {
+      await fetch('/api/approve', { method: 'POST' });
+      fetchStatus();
+    }
+    async function fetchStatus() {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+      if (!data.state) return;
+      const st = data.state;
+      const banner = document.getElementById('approval-banner');
+      if (data.paused_reason) { banner.classList.remove('hidden'); document.getElementById('approval-reason').innerText = data.paused_reason; }
+      else { banner.classList.add('hidden'); }
+      document.getElementById('ledger-badge').innerText = data.ledger_valid ? `SHA-256 账本校验: 通过 (${st.trace_ledger.length} 条)` : '警告: 账本哈希链异常!';
+      document.getElementById('budget-info').innerHTML = `<div>迭代步数: <b style="color:#38bdf8">${st.budget.current_step} / ${st.budget.max_steps}</b></div><div>Token 消耗: <b style="color:#38bdf8">${st.budget.used_tokens} / ${st.budget.max_tokens}</b></div>`;
+      document.getElementById('plan-list').innerHTML = st.plan.map(t => `<div class="item-box"><div class="row-between"><span>[${t.id}] ${t.worker}</span><span>${t.status.state}</span></div><div style="color:#cbd5e1;">${t.description}</div></div>`).join('') || 'Planner 正在拆解任务...';
+      const png = (st.artifacts || []).find(a => a.endsWith('.png'));
+      if (png) {
+        const cleanPath = png.replace(/\\/g, '/').replace(/^\.?\//, '');
+        document.getElementById('artifact-box').innerHTML = `<img src="/${cleanPath}?t=${Date.now()}" alt="Benchmark Chart" />`;
+      }
+      if (data.latex_report) { document.getElementById('latex-box').innerText = data.latex_report; }
+      document.getElementById('trace-list').innerHTML = [...st.trace_ledger].reverse().map(e => `<div class="item-box"><div class="row-between"><span>#${e.seq} ${e.event_type}</span><span style="color:#64748b;">${e.hash.slice(0, 10)}...</span></div><div style="color:#94a3b8;word-break:break-all;">${JSON.stringify(e.payload).slice(0, 140)}</div></div>`).join('');
+    }
+  </script>
+</body>
+</html>
