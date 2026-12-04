@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONUTF8=1 \
+    PYTHONIOENCODING=utf-8 \
+    MPLCONFIGDIR=/tmp/matplotlib
+
+RUN pip install --no-cache-dir matplotlib numpy pdfplumber \
+    && mkdir -p /workspace /tmp/matplotlib \
+    && chmod 777 /tmp/matplotlib
+
+WORKDIR /workspace

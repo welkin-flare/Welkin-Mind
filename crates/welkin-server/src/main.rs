@@ -6,7 +6,13 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, sync::Arc};
+use std::{
+    env, fs,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::Mutex;
 use tower_http::services::ServeDir;
 use welkin_core::ResearchState;
@@ -37,8 +43,10 @@ struct StatusResp {
 #[tokio::main]
 async fn main() -> Result<()> {
     fs::create_dir_all("output")?;
+    let ollama_url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".to_string());
+    let ollama_model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:3b".to_string());
     let store: SharedStore = Arc::new(Mutex::new(AppStore {
-        orchestrator: Orchestrator::new("http://localhost:11434", "qwen2.5:3b"),
+        orchestrator: Orchestrator::new(ollama_url, ollama_model),
         state: None,
         paused_reason: None,
         latex_report: None,
@@ -66,10 +74,14 @@ async fn serve_workbench() -> Html<&'static str> {
     Html(include_str!("workbench.html"))
 }
 
+static TASK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 async fn api_start(State(store): State<SharedStore>, Json(req): Json<StartReq>) -> Json<serde_json::Value> {
+    let task_num = TASK_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let task_id = format!("exp-web-{task_num:03}");
     {
         let mut s = store.lock().await;
-        s.state = Some(ResearchState::new("exp-web-001", req.prompt, vec![]));
+        s.state = Some(ResearchState::new(task_id, req.prompt, vec![]));
         s.paused_reason = None;
         s.latex_report = None;
     }
@@ -120,14 +132,22 @@ fn spawn_runner(store: SharedStore) {
                 }
                 Ok(StepOutcome::Completed) => {
                     let mut s = store.lock().await;
+                    let mut report_err = None;
                     if let Some(mut st) = s.state.take() {
-                        if let Ok(tex) = s.orchestrator.synthesize_latex_report(&mut st).await {
-                            let _ = export_artifacts(&st, &tex);
-                            s.latex_report = Some(tex);
+                        match s.orchestrator.synthesize_latex_report(&mut st).await {
+                            Ok(tex) => {
+                                if let Err(e) = export_artifacts(&st, &tex) {
+                                    report_err = Some(format!("导出研究产物失败: {e}"));
+                                }
+                                s.latex_report = Some(tex);
+                            }
+                            Err(e) => {
+                                report_err = Some(format!("LaTeX 报告生成失败: {e}"));
+                            }
                         }
                         s.state = Some(st);
                     }
-                    s.paused_reason = None;
+                    s.paused_reason = report_err;
                     break;
                 }
                 Err(e) => {

@@ -33,6 +33,7 @@ def extract_pdf(pdf_path: str):
         except ImportError:
             return {
                 "ok": False,
+                "error_code": "missing_dependency",
                 "error": "未安装 pdfplumber 或 pymupdf，请在当前 conda 环境中运行: pip install pdfplumber"
             }
 
@@ -46,6 +47,10 @@ def extract_pdf(pdf_path: str):
     }
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     if len(sys.argv) < 2:
         print(json.dumps({"ok": False, "error": "缺少 PDF 路径参数"}, ensure_ascii=False))
         sys.exit(1)

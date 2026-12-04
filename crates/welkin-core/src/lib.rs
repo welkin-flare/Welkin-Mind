@@ -153,8 +153,8 @@ impl ResearchState {
     /// 校验整条 Trace 账本是否被篡改（供 Workbench 回放审计使用）
     pub fn verify_ledger_integrity(&self) -> bool {
         let mut expected_prev = "GENESIS".to_string();
-        for entry in &self.trace_ledger {
-            if entry.prev_hash != expected_prev {
+        for (idx, entry) in self.trace_ledger.iter().enumerate() {
+            if entry.seq != idx as u64 + 1 || entry.prev_hash != expected_prev {
                 return false;
             }
             let recomputed = TraceEntry::compute_hash(
@@ -186,5 +186,13 @@ mod tests {
         // 模拟有人恶意篡改中间日志内容
         state.trace_ledger[1].payload = serde_json::json!({ "step": 999 });
         assert!(!state.verify_ledger_integrity());
+    }
+
+    #[test]
+    fn test_budget_check_exceeded() {
+        let mut budget = Budget::default();
+        assert!(budget.check_exceeded().is_none());
+        budget.current_step = budget.max_steps;
+        assert!(budget.check_exceeded().is_some());
     }
 }
