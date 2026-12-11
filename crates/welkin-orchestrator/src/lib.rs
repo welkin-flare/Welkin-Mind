@@ -1,11 +1,13 @@
-use std::time::Instant;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use welkin_core::{ResearchState, SubTask, TaskStatus, WorkerType};
-use welkin_lit::WelkinCatch;
-use welkin_sandbox::WelkinSandbox;
+pub use welkin_lit::{list_local_pdfs, WelkinCatch};
+pub use welkin_sandbox::{SandboxDiagnostics, SandboxResult, WelkinSandbox};
 
 #[derive(Debug, Clone)]
 pub enum StepOutcome {
@@ -22,7 +24,12 @@ pub struct OllamaClient {
 
 impl OllamaClient {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
-        Self { http: Client::new(), base_url: base_url.into(), model: model.into() }
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(180))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { http, base_url: base_url.into(), model: model.into() }
     }
 
     pub async fn chat_json(&self, system_prompt: &str, user_prompt: &str) -> Result<(String, u64)> {
@@ -50,11 +57,7 @@ struct RawPlanResponse { tasks: Vec<RawPlanItem> }
 #[derive(Deserialize)]
 struct RawPlanItem { id: String, description: String, worker: String }
 #[derive(Deserialize)]
-struct SearchKeywordResp { query: String }
-#[derive(Deserialize)]
 struct PdfDigestResp { real_title: String, authors: Vec<String>, year: Option<u32>, key_findings: String }
-#[derive(Deserialize)]
-struct SandboxCodeResp { python_code: String }
 #[derive(Deserialize)]
 struct LatexSectionsResp { abstract_cn: String, literature_review_cn: String, conclusion_cn: String }
 #[derive(Deserialize, Serialize)]
@@ -75,7 +78,20 @@ impl Orchestrator {
         }
     }
 
+    pub async fn sandbox_status(&self) -> SandboxDiagnostics {
+        self.sandbox.probe_status().await
+    }
+
+    pub async fn ensure_sandbox_ready(&self) -> Result<SandboxDiagnostics> {
+        self.sandbox.ensure_ready().await
+    }
+
     pub async fn step(&self, state: &mut ResearchState) -> Result<StepOutcome> {
+        if let Err(err) = self.sandbox.ensure_ready().await {
+            let reason = err.to_string();
+            state.append_trace("SANDBOX_PREFLIGHT_BLOCKED", json!({ "reason": reason }));
+            return Ok(StepOutcome::PausedForHuman { reason });
+        }
         if let Some(reason) = state.budget.check_exceeded() {
             state.append_trace("BUDGET_HALT", json!({ "reason": reason }));
             return Ok(StepOutcome::PausedForHuman { reason: reason.to_string() });
@@ -147,16 +163,50 @@ impl Orchestrator {
             lit_context.push_str(&format!("- 引用键 [\\cite{{{}}}] 论文《{}》：核心结论：{}\n", key, title, summary));
         }
 
-        let mut figure_tex = String::new();
-        if let Some(png_path) = state.artifacts.iter().find(|p| p.ends_with(".png")) {
-            let rel_path = png_path.replace('\\', "/").trim_start_matches("output/").to_string();
-            figure_tex = format!(
-                "\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.78\\textwidth]{{{}}}\n\\caption{{Welkin-Mind 隔离沙盒自动生成的实验对比图表}}\n\\end{{figure}}",
-                rel_path
-            );
+        let mut figure_captions = std::collections::HashMap::<String, String>::new();
+        for artifact in &state.artifacts {
+            if artifact.ends_with("metrics.json")
+                && let Ok(raw) = fs::read_to_string(artifact)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(figs) = v["figures"].as_array()
+            {
+                for fig in figs {
+                    if let Some(fname) = fig["file"].as_str() {
+                        let paper = fig["paper_title"].as_str().unwrap_or("文献原文");
+                        let cap = fig["caption"].as_str().unwrap_or("");
+                        let page = fig["page"].as_u64().unwrap_or(1);
+                        let desc = if cap.is_empty() {
+                            format!("摘自《{paper}》第 {page} 页")
+                        } else {
+                            format!("摘自《{paper}》第 {page} 页：{cap}")
+                        };
+                        figure_captions.insert(fname.to_string(), escape_tex(&desc));
+                    }
+                }
+            }
         }
 
-        let sys = "你是学术论文撰写助手。请根据课题与文献证据生成中文科研报告的三个章节（禁止使用未转义的 % _ & #，百分比请写'百分之'）。严格输出 JSON：{\"abstract_cn\": \"摘要\", \"literature_review_cn\": \"文献综述与对比（可引用 \\cite{welkin_local_1}）\", \"conclusion_cn\": \"结论与展望\"}";
+        let mut figure_tex = String::new();
+        for png_path in state.artifacts.iter().filter(|p| p.ends_with(".png")).take(4) {
+            let norm = png_path.replace('\\', "/");
+            let rel_path = norm.trim_start_matches("output/");
+            let fname = Path::new(&norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("figure.png");
+            let caption = figure_captions
+                .get(fname)
+                .cloned()
+                .unwrap_or_else(|| "Welkin-Mind 隔离沙盒从论文原文摘取的图像".to_string());
+            if !figure_tex.is_empty() {
+                figure_tex.push_str("\n\n");
+            }
+            figure_tex.push_str(&format!(
+                "\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.78\\textwidth]{{{rel_path}}}\n\\caption{{{caption}}}\n\\end{{figure}}"
+            ));
+        }
+
+        let sys = "你是学术论文撰写助手。请根据课题与文献证据生成中文科研报告的三个章节（禁止使用未转义的 % _ & #，百分比请写'百分之'；在 JSON 字符串中使用 \\\\cite{...} 引用文献，不要使用 \\textcite）。严格输出 JSON：{\"abstract_cn\": \"摘要\", \"literature_review_cn\": \"文献综述与对比（可引用 \\\\cite{welkin_local_1}）\", \"conclusion_cn\": \"结论与展望\"}";
         let user = format!("研究课题：{}\n可用文献：\n{}\n沙盒产物：{:?}", state.prompt, lit_context, state.artifacts);
         let (raw_json, tokens) = self.llm.chat_json(sys, &user).await?;
         state.budget.used_tokens += tokens;
@@ -177,8 +227,8 @@ impl Orchestrator {
     }
 
     async fn run_planner(&self, state: &mut ResearchState) -> Result<Vec<SubTask>> {
-        let sys = "你是 Welkin-Mind 的科研任务规划器。请将课题拆解为 2 个互补子任务：第1个必须是 'literature_engine'（提取文献数据），第2个必须是 'docker_sandbox'（用 Python 统计对比指标并画图）。严格输出 JSON：{\"tasks\": [{\"id\": \"step-1\", \"description\": \"...\", \"worker\": \"literature_engine\"}, {\"id\": \"step-2\", \"description\": \"...\", \"worker\": \"docker_sandbox\"}]}";
-        let user = format!("研究课题：{}\n本地 PDF 数量：{}", state.prompt, state.local_pdfs.len());
+        let sys = "你是 Welkin-Mind 的科研任务规划器。请围绕研究课题拆解为 2 个互补子任务：第1个必须是 'literature_engine'（围绕研究课题检索学术文献并提取数据），第2个必须是 'docker_sandbox'（在隔离沙盒中从捕获的论文 PDF 中摘取原文图像并整理图像元数据）。严格输出 JSON：{\"tasks\": [{\"id\": \"step-1\", \"description\": \"...\", \"worker\": \"literature_engine\"}, {\"id\": \"step-2\", \"description\": \"...\", \"worker\": \"docker_sandbox\"}]}";
+        let user = format!("研究课题：{}", state.prompt);
         let (raw_json, tokens) = self.llm.chat_json(sys, &user).await?;
         state.budget.used_tokens += tokens;
         let parsed: RawPlanResponse = serde_json::from_str(&raw_json).with_context(|| format!("Planner JSON 异常: {raw_json}"))?;
@@ -198,23 +248,30 @@ impl Orchestrator {
                     println!("  [WelkinCatch 缓存] 复用已提取的 {} 篇文献卡片...", state.paper_cards.len());
                     return Ok(serde_json::to_string_pretty(&state.paper_cards)?);
                 }
-                let kw_sys = "Extract ONLY 2 to 3 core English ASCII search keywords separated by spaces. Never output Chinese or commas. Strictly output JSON: {\"query\": \"english keywords\"}";
-                let kw_input = format!("研究课题：{}\n子任务：{}", state.prompt, task.description);
+                let kw_sys = "You are an academic search keyword translator. Translate the user's research topic into 2 to 3 concise English ASCII search terms separated by spaces for querying arXiv. Example: \"外汇的去中心化对全球市场的影响\" -> {\"query\": \"decentralized foreign exchange\"}. Never output Chinese, commas, or generic words like extraction/PDF unless the topic itself is about them. Strictly output JSON: {\"query\": \"english keywords\"}";
+                let kw_input = format!("研究课题：{}", state.prompt);
                 let (kw_json, tokens) = self.llm.chat_json(kw_sys, &kw_input).await?;
                 state.budget.used_tokens += tokens;
-                let mut kw: SearchKeywordResp = serde_json::from_str(&kw_json)
-                    .unwrap_or(SearchKeywordResp { query: String::new() });
-                if kw.query.trim().is_empty() || !kw.query.is_ascii() {
+
+                let mut query_text = parse_search_query_from_json(&kw_json);
+                if query_text.is_empty() {
+                    let retry_sys = "Translate this topic into 2 English words only. Output JSON: {\"query\": \"word1 word2\"}";
+                    if let Ok((retry_json, r_tokens)) = self.llm.chat_json(retry_sys, &state.prompt).await {
+                        state.budget.used_tokens += r_tokens;
+                        query_text = parse_search_query_from_json(&retry_json);
+                    }
+                }
+                if query_text.is_empty() {
                     let prompt_ascii = extract_ascii_keywords(&state.prompt);
-                    kw.query = if prompt_ascii.is_empty() {
-                        "small language models information extraction".to_string()
+                    query_text = if prompt_ascii.is_empty() {
+                        state.prompt.clone()
                     } else {
                         prompt_ascii
                     };
                 }
 
-                println!("  [WelkinCatch] 正在捕获文献（关键词: \"{}\"）...", kw.query);
-                let mut cards = self.catcher.catch_papers(&kw.query, 3).await?;
+                println!("  [WelkinCatch] 正在捕获文献（关键词: \"{}\"）...", query_text);
+                let mut cards = self.catcher.catch_papers(&query_text, 3).await?;
 
                 for (i, card) in cards.iter_mut().enumerate() {
                     if !card.extracted_text.is_empty() {
@@ -242,45 +299,83 @@ impl Orchestrator {
                 Ok(serde_json::to_string_pretty(&cards)?)
             }
             WorkerType::DockerSandbox => {
-                let code_sys = "你是 Python 科研实验代码生成器。必须严格围绕“研究课题”与“参考文献摘要”编写独立可运行的 Python 脚本（禁止编造与课题无关的模型对比数据）。仅用 json 和 matplotlib.pyplot，禁止在图表中用中文，全部使用英文标签；禁止把不同量纲/单位的指标（如百分比、延迟秒数、内存GB）堆叠在同一根柱子上，如需对比多指标请使用分组柱状图或子图。将指标保存为当前目录下的 'metrics.json'，图表保存为 'benchmark.png'（保存后必须调用 plt.close()）。严格输出 JSON：{\"python_code\": \"import json...\"}";
-                let context_msg = format!(
-                    "研究课题：{}\n任务要求：{}\n参考文献摘要：{:?}",
-                    state.prompt, task.description, state.paper_cards
-                );
-                let (code_json, tokens) = self.llm.chat_json(code_sys, &context_msg).await?;
-                state.budget.used_tokens += tokens;
+                let run_scope = format!("{}/{}", state.task_id, task.id);
+                let run_dir = self.sandbox.prepare_run_dir(&run_scope)?;
+                let src_dir = run_dir.join("papers_src");
+                if src_dir.exists() {
+                    let _ = fs::remove_dir_all(&src_dir);
+                }
+                fs::create_dir_all(&src_dir).context("创建沙盒论文缓存目录失败")?;
 
-                let fallback_py = build_fallback_python(&state.prompt, &state.paper_cards);
+                let mut manifest = Vec::new();
+                for (idx, card) in state.paper_cards.iter().take(4).enumerate() {
+                    let title = card["title"].as_str().unwrap_or("Untitled").to_string();
+                    let source = card["source"].as_str().unwrap_or("").to_string();
+                    let filename = format!("paper_{}.pdf", idx + 1);
+                    let dest = src_dir.join(&filename);
 
-                let py_code = serde_json::from_str::<SandboxCodeResp>(&code_json)
-                    .map(|r| format!("import matplotlib\nmatplotlib.use('Agg')\n{}", r.python_code))
-                    .unwrap_or_else(|_| fallback_py.clone());
+                    let mut saved = false;
+                    if let Some(local_path) = source.strip_prefix("local_pdf:") {
+                        if fs::copy(local_path, &dest).is_ok() {
+                            saved = true;
+                        }
+                    } else if let Some(pdf_url) = card["pdf_url"].as_str() {
+                        println!("  [WelkinCatch PDF] 正在下载论文原文用于沙盒摘图: {} ...", pdf_url);
+                        match self.catcher.download_pdf_to(pdf_url, &dest).await {
+                            Ok(bytes) => {
+                                println!("    -> 已缓存 PDF ({} KB): {}", bytes / 1024, filename);
+                                saved = true;
+                            }
+                            Err(e) => {
+                                println!("    -> 下载论文 PDF 失败 ({pdf_url}): {e}");
+                            }
+                        }
+                    }
+
+                    if saved {
+                        manifest.push(json!({
+                            "file": filename,
+                            "title": title,
+                            "source": source,
+                        }));
+                    }
+                }
+
+                fs::write(
+                    src_dir.join("manifest.json"),
+                    serde_json::to_string_pretty(&manifest)?,
+                )?;
+
+                let py_code = build_pdf_figure_extractor_python();
+                let remaining_secs = state
+                    .budget
+                    .max_docker_secs
+                    .saturating_sub(state.budget.used_docker_secs)
+                    .clamp(5, 120);
 
                 let started = Instant::now();
-                let sb_res = self.sandbox.run_python_experiment(&task.id, &py_code)?;
-                println!("    [WelkinSandbox 完毕] 模式: {} | 退出码: {} | 产出: {:?}", sb_res.mode, sb_res.exit_code, sb_res.generated_files);
+                let sb_res = self
+                    .sandbox
+                    .run_python_experiment_with_timeout(&run_scope, &py_code, remaining_secs)
+                    .await?;
+                println!(
+                    "    [WelkinSandbox 摘图完毕] 模式: {} | 退出码: {} | 产出: {:?}",
+                    sb_res.mode, sb_res.exit_code, sb_res.generated_files
+                );
+                if !sb_res.stderr.trim().is_empty() {
+                    let stderr_preview: String = sb_res.stderr.trim().chars().take(300).collect();
+                    println!("    [WelkinSandbox 日志] {}", stderr_preview);
+                }
 
-                let final_res = if sb_res.exit_code != 0 || sb_res.generated_files.is_empty() {
-                    if !sb_res.stderr.trim().is_empty() {
-                        let stderr_preview: String = sb_res.stderr.trim().chars().take(300).collect();
-                        println!("    [WelkinSandbox 异常详情] {}", stderr_preview);
-                    }
-                    println!("    [WelkinSandbox 自愈] 模型脚本执行异常，切换标准基准脚本重跑...");
-                    let healed = self.sandbox.run_python_experiment(&task.id, &fallback_py)?;
-                    println!("    [WelkinSandbox 自愈完毕] 模式: {} | 退出码: {} | 产出: {:?}", healed.mode, healed.exit_code, healed.generated_files);
-                    healed
-                } else {
-                    sb_res
-                };
-                let elapsed_secs = ((started.elapsed().as_millis() + 999) / 1000) as u64;
+                let elapsed_secs = started.elapsed().as_millis().div_ceil(1000) as u64;
                 state.budget.used_docker_secs += elapsed_secs.max(1);
 
-                for f in &final_res.generated_files {
+                for f in &sb_res.generated_files {
                     if !state.artifacts.contains(f) {
                         state.artifacts.push(f.clone());
                     }
                 }
-                Ok(serde_json::to_string_pretty(&final_res)?)
+                Ok(serde_json::to_string_pretty(&sb_res)?)
             }
         }
     }
@@ -288,20 +383,86 @@ impl Orchestrator {
         if output.trim().is_empty() || output.trim() == "{}" {
             return Ok(VerifyVerdict { passed: false, feedback: "执行器未产出有效数据".to_string() });
         }
-        if task.worker == WorkerType::LiteratureEngine && !state.paper_cards.is_empty() {
+        if task.worker == WorkerType::LiteratureEngine {
+            if state.paper_cards.is_empty() {
+                return Ok(VerifyVerdict { passed: false, feedback: "未捕获到任何文献卡片".to_string() });
+            }
+            let valid_cards = state.paper_cards.iter().all(|c| {
+                !c["title"].as_str().unwrap_or("").trim().is_empty()
+                    && !c["bibtex"].as_str().unwrap_or("").trim().is_empty()
+            });
+            if !valid_cards {
+                return Ok(VerifyVerdict { passed: false, feedback: "文献卡片缺少标题或 BibTeX 引用信息".to_string() });
+            }
             return Ok(VerifyVerdict {
                 passed: true,
                 feedback: format!("WelkinCatch 已确认 {} 篇带 BibTeX 的文献卡片", state.paper_cards.len()),
             });
         }
-        if task.worker == WorkerType::DockerSandbox && !state.artifacts.is_empty() {
+        if task.worker == WorkerType::DockerSandbox {
+            let Ok(sb) = serde_json::from_str::<SandboxResult>(output) else {
+                return Ok(VerifyVerdict { passed: false, feedback: "沙盒输出结构无法解析".to_string() });
+            };
+            if sb.timed_out || sb.exit_code != 0 {
+                return Ok(VerifyVerdict {
+                    passed: false,
+                    feedback: format!("沙盒运行失败 (exit_code={}): {}", sb.exit_code, sb.stderr.chars().take(200).collect::<String>()),
+                });
+            }
+            let has_json = sb.generated_files.iter().any(|p| p.ends_with(".json"));
+            let has_png = sb.generated_files.iter().any(|p| p.ends_with(".png"));
+            if !has_json || !has_png {
+                return Ok(VerifyVerdict {
+                    passed: false,
+                    feedback: format!("沙盒缺少必要产物（需要 .json 指标与 .png 图表），当前仅产出: {:?}", sb.generated_files),
+                });
+            }
+            for artifact in &sb.generated_files {
+                let path = Path::new(artifact);
+                if artifact.ends_with(".json") {
+                    let Ok(raw) = fs::read_to_string(path) else {
+                        return Ok(VerifyVerdict { passed: false, feedback: format!("无法读取指标文件: {artifact}") });
+                    };
+                    if serde_json::from_str::<serde_json::Value>(&raw).is_err() {
+                        return Ok(VerifyVerdict { passed: false, feedback: format!("指标文件不是合法 JSON: {artifact}") });
+                    }
+                } else if artifact.ends_with(".png") {
+                    let Ok(bytes) = fs::read(path) else {
+                        return Ok(VerifyVerdict { passed: false, feedback: format!("无法读取图表文件: {artifact}") });
+                    };
+                    if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                        return Ok(VerifyVerdict { passed: false, feedback: format!("图表文件非有效 PNG 格式: {artifact}") });
+                    }
+                }
+            }
             return Ok(VerifyVerdict {
                 passed: true,
-                feedback: format!("WelkinSandbox 已真实产出 {} 个实验文件: {:?}", state.artifacts.len(), state.artifacts),
+                feedback: format!("WelkinSandbox ({}) 已校验产出 {} 个有效实验文件: {:?}", sb.mode, sb.generated_files.len(), sb.generated_files),
             });
         }
         Ok(VerifyVerdict { passed: true, feedback: "校验通过".to_string() })
     }
+}
+
+fn parse_search_query_from_json(raw_json: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return extract_ascii_keywords(raw_json);
+    };
+    for key in ["query", "keywords", "search_query"] {
+        if let Some(s) = val[key].as_str() {
+            let cleaned = extract_ascii_keywords(s);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        } else if let Some(arr) = val[key].as_array() {
+            let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            let cleaned = extract_ascii_keywords(&joined.join(" "));
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    String::new()
 }
 
 fn extract_ascii_keywords(text: &str) -> String {
@@ -313,62 +474,193 @@ fn extract_ascii_keywords(text: &str) -> String {
         .join(" ")
 }
 
-fn build_fallback_python(prompt: &str, paper_cards: &[serde_json::Value]) -> String {
-    let cards_text = serde_json::to_string(paper_cards).unwrap_or_default().to_ascii_lowercase();
-    let prompt_lower = prompt.to_ascii_lowercase();
-    let is_slm_benchmark = cards_text.contains("slm_benchmark")
-        || cards_text.contains("qwen2.5-3b")
-        || prompt_lower.contains("3b")
-        || prompt_lower.contains("70b")
-        || prompt.contains("小参数");
+fn build_pdf_figure_extractor_python() -> String {
+    r#"import io
+import json
+import re
+import sys
+from pathlib import Path
+import fitz
+from PIL import Image, ImageStat
 
-    if is_slm_benchmark {
-        return "import json\nimport matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nmetrics = {'3B_Model': {'schema_adherence': 94.2, 'entity_f1': 88.5}, '70B_Model': {'schema_adherence': 96.5, 'entity_f1': 91.0}}\nwith open('metrics.json', 'w') as f:\n    json.dump(metrics, f, indent=2)\nlabels = ['Schema Adherence (%)', 'Entity F1 (%)']\nplt.figure(figsize=(6, 4))\nplt.bar([0, 1], [94.2, 88.5], width=0.35, label='Qwen2.5-3B')\nplt.bar([0.35, 1.35], [96.5, 91.0], width=0.35, label='70B Frontier')\nplt.xticks([0.175, 1.175], labels)\nplt.ylabel('Score (%)')\nplt.title('3B vs 70B Extraction Benchmark')\nplt.legend()\nplt.tight_layout()\nplt.savefig('benchmark.png', dpi=150)\nplt.close()\n".to_string();
+FIG_RE = re.compile(r'^(?:Figure|Fig\.|FIG\.|图)\s*\d+[:.\s]', re.IGNORECASE)
+
+def clean_text(s):
+    return ' '.join((s or '').split())
+
+def find_caption_near(blocks, y_ref):
+    best = ''
+    best_dist = 1e9
+    for b in blocks:
+        if len(b) < 5:
+            continue
+        txt = clean_text(b[4])
+        if FIG_RE.match(txt):
+            dist = abs(b[1] - y_ref)
+            if dist < best_dist:
+                best_dist = dist
+                best = txt[:220]
+    return best
+
+def main():
+    src_dir = Path('papers_src')
+    manifest_path = src_dir / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.exists() else []
+
+    if not manifest:
+        metrics = {'mode': 'paper_figure_extraction', 'source_pdfs': [], 'figure_count': 0, 'figures': []}
+        Path('metrics.json').write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding='utf-8')
+        print('未获取到可摘取图像的论文 PDF（请检查网络连接或将相关 PDF 放入 papers/ 目录）', file=sys.stderr)
+        sys.exit(1)
+
+    figures = []
+    source_pdfs = []
+    max_total = 4
+
+    for item in manifest:
+        pdf_path = src_dir / item['file']
+        if not pdf_path.exists():
+            continue
+        paper_title = item.get('title') or pdf_path.stem
+        source_pdfs.append({'file': item['file'], 'title': paper_title, 'source': item.get('source', '')})
+
+        doc = fitz.open(str(pdf_path))
+        paper_figs = 0
+        seen_xrefs = set()
+        scan_pages = min(12, len(doc))
+
+        # 1. 优先摘取 PDF 内嵌位图图像
+        for page_idx in range(scan_pages):
+            if len(figures) >= max_total or paper_figs >= 2:
+                break
+            page = doc[page_idx]
+            blocks = page.get_text('blocks')
+            for img_info in page.get_images(full=True):
+                if len(figures) >= max_total or paper_figs >= 2:
+                    break
+                xref = img_info[0]
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+                try:
+                    extracted = doc.extract_image(xref)
+                    raw_bytes = extracted.get('image', b'')
+                    if len(raw_bytes) < 2048:
+                        continue
+                    im = Image.open(io.BytesIO(raw_bytes))
+                    w, h = im.size
+                    if w < 180 or h < 140:
+                        continue
+                    stat = ImageStat.Stat(im.convert('RGB'))
+                    if sum(stat.stddev) < 4.5:
+                        continue
+                    out_name = f'figure_{len(figures) + 1}.png'
+                    im.convert('RGB').save(out_name, format='PNG')
+
+                    caption = ''
+                    try:
+                        rects = page.get_image_rects(xref)
+                        if rects:
+                            caption = find_caption_near(blocks, rects[0].y1)
+                    except Exception:
+                        pass
+
+                    figures.append({
+                        'file': out_name,
+                        'paper_title': paper_title,
+                        'page': page_idx + 1,
+                        'kind': 'embedded_image',
+                        'width': w,
+                        'height': h,
+                        'caption': caption,
+                    })
+                    paper_figs += 1
+                except Exception:
+                    continue
+
+        # 2. 若论文插图主要是矢量图形（如 LaTeX TikZ / PDF 矢量图），按 Figure 图注区域精准裁剪渲染
+        if paper_figs < 2 and len(figures) < max_total:
+            for page_idx in range(scan_pages):
+                if len(figures) >= max_total or paper_figs >= 2:
+                    break
+                page = doc[page_idx]
+                blocks = page.get_text('blocks')
+                drawings = page.get_drawings()
+                for b in blocks:
+                    if len(figures) >= max_total or paper_figs >= 2:
+                        break
+                    if len(b) < 5:
+                        continue
+                    txt = clean_text(b[4])
+                    if not FIG_RE.match(txt):
+                        continue
+                    x0, y0, x1, y1 = b[0], b[1], b[2], b[3]
+                    band_top = max(page.rect.y0 + 20, y0 - page.rect.height * 0.45)
+                    cand_rects = [
+                        d['rect'] for d in drawings
+                        if d.get('rect') and d['rect'].y1 <= y0 + 4 and d['rect'].y0 >= band_top
+                        and (d['rect'].width > 8 or d['rect'].height > 8)
+                    ]
+                    if cand_rects:
+                        rx0 = max(page.rect.x0 + 18, min(r.x0 for r in cand_rects) - 14)
+                        ry0 = max(page.rect.y0 + 18, min(r.y0 for r in cand_rects) - 14)
+                        rx1 = min(page.rect.x1 - 18, max(max(r.x1 for r in cand_rects), x1) + 14)
+                        ry1 = min(page.rect.y1 - 18, y1 + 10)
+                    else:
+                        rx0 = page.rect.x0 + 28
+                        ry0 = max(page.rect.y0 + 24, y0 - page.rect.height * 0.34)
+                        rx1 = page.rect.x1 - 28
+                        ry1 = min(page.rect.y1 - 18, y1 + 10)
+
+                    if rx1 - rx0 < 120 or ry1 - ry0 < 90:
+                        continue
+                    clip = fitz.Rect(rx0, ry0, rx1, ry1)
+                    pix = page.get_pixmap(dpi=180, clip=clip, alpha=False)
+                    if pix.width < 200 or pix.height < 120:
+                        continue
+                    out_name = f'figure_{len(figures) + 1}.png'
+                    pix.save(out_name)
+                    figures.append({
+                        'file': out_name,
+                        'paper_title': paper_title,
+                        'page': page_idx + 1,
+                        'kind': 'vector_figure_crop',
+                        'width': pix.width,
+                        'height': pix.height,
+                        'caption': txt[:220],
+                    })
+                    paper_figs += 1
+
+        # 3. 若整篇论文均为纯公式/文字且无 Figure 插图，则摘取第 1 页原文核心视图作为证据快照
+        if paper_figs == 0 and len(figures) < max_total and len(doc) > 0:
+            page = doc[0]
+            pix = page.get_pixmap(dpi=150, alpha=False)
+            out_name = f'figure_{len(figures) + 1}.png'
+            pix.save(out_name)
+            figures.append({
+                'file': out_name,
+                'paper_title': paper_title,
+                'page': 1,
+                'kind': 'page_preview',
+                'width': pix.width,
+                'height': pix.height,
+                'caption': '论文原文首页视图（原文无独立插图）',
+            })
+
+    metrics = {
+        'mode': 'paper_figure_extraction',
+        'source_pdfs': source_pdfs,
+        'figure_count': len(figures),
+        'figures': figures,
     }
+    Path('metrics.json').write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding='utf-8')
+    if not figures:
+        print('未能从论文 PDF 中提取到有效图像', file=sys.stderr)
+        sys.exit(1)
 
-    let topic = extract_ascii_keywords(prompt);
-    let chart_title = if topic.is_empty() {
-        "Research Literature Coverage Overview".to_string()
-    } else {
-        format!("Research Evidence: {}", topic)
-    };
-
-    let mut labels = Vec::new();
-    let mut years = Vec::new();
-    for (idx, card) in paper_cards.iter().take(6).enumerate() {
-        let year = card["year"].as_u64().unwrap_or(2026);
-        let raw_title = card["title"].as_str().unwrap_or("Paper");
-        let ascii_title: String = raw_title
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
-            .take(18)
-            .collect();
-        let label = if ascii_title.trim().is_empty() {
-            format!("Ref-{}", idx + 1)
-        } else {
-            format!("Ref-{} {}", idx + 1, ascii_title.trim())
-        };
-        labels.push(label);
-        years.push(year);
-    }
-    if labels.is_empty() {
-        labels.push("Topic Query".to_string());
-        years.push(2026);
-    }
-
-    let metrics_json = serde_json::json!({
-        "topic": topic,
-        "paper_count": paper_cards.len(),
-        "references": labels.iter().zip(years.iter()).map(|(l, y)| serde_json::json!({"label": l, "year": y})).collect::<Vec<_>>()
-    });
-    let labels_py = serde_json::to_string(&labels).unwrap_or_else(|_| "[\"Ref-1\"]".to_string());
-    let years_py = serde_json::to_string(&years).unwrap_or_else(|_| "[2026]".to_string());
-    let metrics_py = serde_json::to_string_pretty(&metrics_json).unwrap_or_else(|_| "{}".to_string());
-    let title_py = serde_json::to_string(&chart_title).unwrap_or_else(|_| "\"Research Overview\"".to_string());
-
-    format!(
-        "import json\nimport matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nmetrics = {metrics_py}\nwith open('metrics.json', 'w', encoding='utf-8') as f:\n    json.dump(metrics, f, indent=2, ensure_ascii=False)\nlabels = {labels_py}\nyears = {years_py}\nplt.figure(figsize=(7, 4))\nplt.barh(labels, years, color='#00b894')\nplt.xlim(min(years) - 2, max(years) + 1)\nplt.xlabel('Publication Year')\nplt.title({title_py})\nplt.tight_layout()\nplt.savefig('benchmark.png', dpi=150)\nplt.close()\n"
-    )
+if __name__ == '__main__':
+    main()
+"#.to_string()
 }
 
 fn extract_bibtex_key(bibtex: &str) -> Option<&str> {
@@ -383,18 +675,61 @@ fn escape_tex(s: &str) -> String {
     s.replace('&', "\\&").replace('%', "\\%").replace('#', "\\#").replace('_', "\\_")
 }
 
+fn recover_json_corrupted_tex(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        let rest: String = chars[idx + 1..].iter().take(8).collect();
+        match ch {
+            '\t' => {
+                if ["ext", "ab", "op", "itle", "oday"].iter().any(|p| rest.starts_with(p)) {
+                    out.push_str("\\t");
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\r' => {
+                if ["ef", "ight"].iter().any(|p| rest.starts_with(p)) {
+                    out.push_str("\\r");
+                }
+            }
+            '\x08' => {
+                if ["egin", "ib", "old"].iter().any(|p| rest.starts_with(p)) {
+                    out.push_str("\\b");
+                }
+            }
+            '\x0c' => {
+                if ["rac", "igure", "ootnote"].iter().any(|p| rest.starts_with(p)) {
+                    out.push_str("\\f");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn sanitize_tex(s: &str) -> String {
-    // 清理 JSON 解码单反斜杠时可能误引入的控制字符（如 \r），并保护 \cite{...} / \ref{...} / \label{...} 中的引用键下划线不被转义
-    let cleaned: String = s.chars().filter(|c| !matches!(c, '\r' | '\x08' | '\x0c')).collect();
+    // 恢复 JSON 单反斜杠被解析为控制字符的 LaTeX 命令（如 \t -> \textcite, \r -> \ref），并保护引用键内的下划线不被转义
+    let cleaned = recover_json_corrupted_tex(s);
     let mut out = String::with_capacity(cleaned.len());
     let chars: Vec<char> = cleaned.chars().collect();
     let mut i = 0;
 
     while i < chars.len() {
         let rest: String = chars[i..].iter().collect();
-        let verbatim_cmd = ["\\cite{", "\\ref{", "\\label{"]
-            .into_iter()
-            .find(|cmd| rest.starts_with(cmd));
+        let verbatim_cmd = [
+            "\\cite{",
+            "\\textcite{",
+            "\\parencite{",
+            "\\ref{",
+            "\\eqref{",
+            "\\label{",
+            "\\url{",
+            "\\href{",
+        ]
+        .into_iter()
+        .find(|cmd| rest.starts_with(cmd));
 
         if let Some(cmd) = verbatim_cmd {
             out.push_str(cmd);
@@ -445,6 +780,64 @@ mod tests {
         let input = "引用\refcite{welkin_local_1}";
         let output = sanitize_tex(input);
         assert!(!output.contains('\r'));
+        assert!(output.contains("\\ref"));
+    }
+
+    #[test]
+    fn test_sanitize_tex_recovers_tab_textcite_and_preserves_underscores() {
+        let input = "文献综述（\textcite{welkin_local_1}）表明准确率达 94.2%。";
+        let output = sanitize_tex(input);
+        assert!(!output.contains('\t'));
+        assert!(output.contains("\\textcite{welkin_local_1}"));
+        assert!(output.contains("94.2\\%"));
+    }
+
+    #[tokio::test]
+    async fn test_verifier_validates_sandbox_artifacts() {
+        let orch = Orchestrator::new("http://localhost:11434", "qwen2.5:3b");
+        let mut state = ResearchState::new("t-verify", "prompt", vec![]);
+        let task = SubTask {
+            id: "step-2".to_string(),
+            description: "run".to_string(),
+            worker: WorkerType::DockerSandbox,
+            status: TaskStatus::Verifying,
+            retry_count: 0,
+            output_summary: None,
+        };
+
+        let temp_dir = std::env::temp_dir().join("welkin_verifier_test");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let json_path = temp_dir.join("metrics.json");
+        let png_path = temp_dir.join("benchmark.png");
+        fs::write(&json_path, "{\"ok\": true}").unwrap();
+        fs::write(&png_path, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]).unwrap();
+
+        let ok_res = SandboxResult {
+            mode: "docker_container".to_string(),
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            generated_files: vec![
+                json_path.to_string_lossy().to_string(),
+                png_path.to_string_lossy().to_string(),
+            ],
+            timed_out: false,
+        };
+        let verdict = orch
+            .run_verifier(&task, &serde_json::to_string(&ok_res).unwrap(), &mut state)
+            .await
+            .unwrap();
+        assert!(verdict.passed, "expected valid artifacts to pass: {}", verdict.feedback);
+
+        // 破坏 PNG 魔数应校验失败
+        fs::write(&png_path, b"not-a-png").unwrap();
+        let bad_verdict = orch
+            .run_verifier(&task, &serde_json::to_string(&ok_res).unwrap(), &mut state)
+            .await
+            .unwrap();
+        assert!(!bad_verdict.passed);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -471,6 +864,22 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_search_query_from_json_handles_variants() {
+        assert_eq!(
+            parse_search_query_from_json(r#"{"query": "decentralized foreign exchange"}"#),
+            "decentralized foreign exchange"
+        );
+        assert_eq!(
+            parse_search_query_from_json(r#"{"keywords": ["foreign", "exchange", "decentralization"]}"#),
+            "foreign exchange decentralization"
+        );
+        assert_eq!(
+            parse_search_query_from_json(r#"{"query": "纯中文"}"#),
+            ""
+        );
+    }
+
+    #[test]
     fn test_extract_ascii_keywords_from_mixed_prompt() {
         assert_eq!(
             extract_ascii_keywords("Transformer Architecture介绍"),
@@ -479,13 +888,13 @@ mod tests {
     }
 
     #[test]
-    fn test_build_fallback_python_aligns_with_non_slm_topic() {
-        let cards = vec![serde_json::json!({
-            "title": "Attention Is All You Need",
-            "year": 2017
-        })];
-        let py = build_fallback_python("Transformer Architecture介绍", &cards);
-        assert!(py.contains("Transformer Architecture"));
-        assert!(!py.contains("3B vs 70B Extraction Benchmark"));
+    fn test_pdf_figure_extractor_script_uses_pymupdf_and_manifest() {
+        let py = build_pdf_figure_extractor_python();
+        assert!(py.contains("import fitz"));
+        assert!(py.contains("papers_src"));
+        assert!(py.contains("manifest.json"));
+        assert!(py.contains("metrics.json"));
+        assert!(py.contains("embedded_image"));
+        assert!(py.contains("vector_figure_crop"));
     }
 }

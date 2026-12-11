@@ -1,13 +1,27 @@
 FROM python:3.11-slim
 
+ARG PIP_INDEX_URL=""
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONUTF8=1 \
     PYTHONIOENCODING=utf-8 \
-    MPLCONFIGDIR=/tmp/matplotlib
+    MPLCONFIGDIR=/tmp/matplotlib \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=60
 
-RUN pip install --no-cache-dir matplotlib numpy pdfplumber \
+COPY requirements.sandbox.txt /tmp/requirements.sandbox.txt
+
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+        pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /tmp/requirements.sandbox.txt; \
+    else \
+        pip install --no-cache-dir -r /tmp/requirements.sandbox.txt; \
+    fi \
+    && rm -f /tmp/requirements.sandbox.txt \
+    && useradd --create-home --uid 10001 --shell /bin/sh welkin \
     && mkdir -p /workspace /tmp/matplotlib \
-    && chmod 777 /tmp/matplotlib
+    && chown -R welkin:welkin /workspace /tmp/matplotlib \
+    && chmod 777 /workspace /tmp/matplotlib
 
+USER welkin
 WORKDIR /workspace

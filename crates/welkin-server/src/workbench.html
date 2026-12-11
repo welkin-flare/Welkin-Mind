@@ -4,6 +4,157 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Welkin-Mind Workbench</title>
+  <style>
+    :root {
+      --font-sans: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+      --font-size: 15px;
+      --line-height: 1.7;
+      --letter-spacing: 0.02em;
+      --section-gap: 24px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 28px 24px 56px;
+      font-family: var(--font-sans);
+      font-size: var(--font-size);
+      line-height: var(--line-height);
+      letter-spacing: var(--letter-spacing);
+      color: #1f2937;
+      background: #fafafa;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    header h1 {
+      font-size: 1.65rem;
+      line-height: 1.3;
+      margin: 0 0 8px;
+    }
+
+    h2 {
+      font-size: 1.15rem;
+      line-height: 1.4;
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    p {
+      margin: 8px 0;
+    }
+
+    section {
+      margin-bottom: var(--section-gap);
+    }
+
+    hr {
+      border: none;
+      border-top: 1px solid #e5e7eb;
+      margin: 22px 0;
+    }
+
+    ul {
+      margin: 8px 0;
+      padding-left: 22px;
+    }
+
+    li + li {
+      margin-top: 10px;
+    }
+
+    input, button, select {
+      font: inherit;
+      letter-spacing: inherit;
+      padding: 6px 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #111827;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:hover:not(:disabled) {
+      background: #f3f4f6;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .gate-box {
+      padding: 12px 14px;
+      border: 1px solid #f59e0b;
+      background: #fffbeb;
+      border-radius: 6px;
+      margin: 12px 0;
+    }
+
+    .error-text {
+      color: #b91c1c;
+      margin-top: 8px;
+    }
+
+    #prompt-input {
+      width: min(100%, 660px);
+      margin: 6px 8px 6px 0;
+    }
+
+    .typo-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 12px;
+      font-size: 0.9rem;
+      color: #4b5563;
+    }
+
+    .typo-bar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    code, pre {
+      font-family: var(--font-mono);
+      letter-spacing: 0;
+    }
+
+    pre {
+      margin: 10px 0 0;
+      padding: 12px 14px;
+      font-size: 0.88em;
+      line-height: 1.6;
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      border-radius: 6px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    img {
+      max-width: 100%;
+      height: auto;
+      display: block;
+      margin: 10px 0;
+      border: 1px solid #e5e7eb;
+      border-radius: 6px;
+      background: #ffffff;
+    }
+  </style>
 </head>
 <body>
   <header>
@@ -11,8 +162,45 @@
     <p>可审计自主科研智能体工作台 · Rust Orchestrator + Qwen2.5 + WelkinCatch + Sandbox</p>
     <p>
       <span id="task-id-chip">TASK: IDLE</span> |
-      <span id="ledger-badge">SHA-256 账本校验: 就绪</span>
+      <span id="ledger-badge">SHA-256 账本校验: 就绪</span> |
+      <span id="sandbox-chip">沙盒环境: 探测中...</span>
+      <button type="button" onclick="refreshSandbox()">刷新环境</button>
+      <button id="prepare-sandbox-btn" type="button" onclick="prepareSandbox()">构建沙盒镜像</button>
     </p>
+    <div id="sandbox-gate" class="gate-box" hidden>
+      <strong>沙盒前置门禁（必须启动 Docker 沙盒环境才可使用，禁止本地运行）：</strong>
+      <p id="sandbox-gate-msg"></p>
+    </div>
+    <p id="local-pdfs-info">本地文献目录 (papers/): 检测中...</p>
+    <div class="typo-bar" aria-label="字体与间距设置">
+      <span>排版设置：</span>
+      <label>
+        字号
+        <select id="typo-size" onchange="applyTypography()">
+          <option value="14px">小 (14px)</option>
+          <option value="15px" selected>标准 (15px)</option>
+          <option value="16px">中 (16px)</option>
+          <option value="18px">大 (18px)</option>
+        </select>
+      </label>
+      <label>
+        行距
+        <select id="typo-line" onchange="applyTypography()">
+          <option value="1.45">紧凑 (1.45)</option>
+          <option value="1.7" selected>舒适 (1.7)</option>
+          <option value="1.95">宽松 (1.95)</option>
+        </select>
+      </label>
+      <label>
+        字距
+        <select id="typo-space" onchange="applyTypography()">
+          <option value="0em">默认 (0)</option>
+          <option value="0.02em" selected>标准 (0.02em)</option>
+          <option value="0.05em">宽松 (0.05em)</option>
+        </select>
+      </label>
+      <button type="button" onclick="resetTypography()">恢复默认</button>
+    </div>
   </header>
 
   <hr />
@@ -22,7 +210,8 @@
     <input id="prompt-input" type="text" size="80"
       value="对比小参数语言模型与大模型在科研文献信息提取中的准确率与延迟差异"
       placeholder="输入你的研究课题 Prompt（支持自动解析 papers/ 目录下的本地 PDF）..." />
-    <button type="button" onclick="startResearch()">启动研究任务</button>
+    <button id="start-btn" type="button" onclick="startResearch()">启动研究任务</button>
+    <p id="start-error" class="error-text" hidden></p>
   </section>
 
   <section id="approval-banner" hidden>
@@ -93,23 +282,79 @@
         .replace(/'/g, '&#39;');
     }
 
+    function safeHref(raw) {
+      if (typeof raw !== 'string') return '';
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('/papers/')) {
+        return trimmed;
+      }
+      return '';
+    }
+
+    function setStartError(msg) {
+      const el = document.getElementById('start-error');
+      if (msg) {
+        el.hidden = false;
+        el.innerText = msg;
+      } else {
+        el.hidden = true;
+        el.innerText = '';
+      }
+    }
+
     async function startResearch() {
       const prompt = document.getElementById('prompt-input').value.trim();
       if (!prompt) return;
+      setStartError('');
       lastRenderedPng = '';
       lastLatexText = '';
-      await fetch('/api/start', {
+      const res = await fetch('/api/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt })
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        setStartError(data.error || 'Docker 沙盒环境未启动，禁止本地运行');
+        fetchStatus();
+        return;
+      }
       if (!pollTimer) pollTimer = setInterval(fetchStatus, 1200);
       fetchStatus();
     }
 
     async function approveTask() {
-      await fetch('/api/approve', { method: 'POST' });
+      setStartError('');
+      const res = await fetch('/api/approve', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        setStartError(data.error || 'Docker 沙盒环境未启动，无法继续执行');
+      }
       fetchStatus();
+    }
+
+    async function refreshSandbox() {
+      setStartError('');
+      await fetch('/api/sandbox/refresh', { method: 'POST' });
+      fetchStatus();
+    }
+
+    async function prepareSandbox() {
+      const btn = document.getElementById('prepare-sandbox-btn');
+      btn.disabled = true;
+      btn.innerText = '正在构建...';
+      setStartError('');
+      try {
+        const res = await fetch('/api/sandbox/prepare', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          setStartError(data.error || '构建沙盒镜像失败，请确认 Docker 已启动');
+        }
+      } finally {
+        btn.disabled = false;
+        btn.innerText = '构建沙盒镜像';
+        fetchStatus();
+      }
     }
 
     async function copyLatex() {
@@ -130,6 +375,35 @@
       try {
         const res = await fetch('/api/status');
         const data = await res.json();
+
+        if (data.sandbox_status) {
+          const sb = data.sandbox_status;
+          document.getElementById('sandbox-chip').innerText =
+            `沙盒 (${sb.ready ? '已就绪' : '未就绪'}): ${sb.message}`;
+          const gate = document.getElementById('sandbox-gate');
+          const startBtn = document.getElementById('start-btn');
+          const prepBtn = document.getElementById('prepare-sandbox-btn');
+          if (sb.ready) {
+            gate.hidden = true;
+            startBtn.disabled = false;
+            prepBtn.hidden = true;
+          } else {
+            gate.hidden = false;
+            document.getElementById('sandbox-gate-msg').innerText = sb.message;
+            startBtn.disabled = true;
+            prepBtn.hidden = !sb.docker_available;
+          }
+        }
+        const pdfs = data.local_pdfs || [];
+        const pdfLinks = pdfs.map(p => {
+          const name = p.replace(/\\/g, '/').split('/').pop();
+          const href = '/papers/' + encodeURIComponent(name);
+          return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(name)}</a>`;
+        }).join('、');
+        document.getElementById('local-pdfs-info').innerHTML = pdfs.length
+          ? `本地文献目录 (papers/): 已发现 ${pdfs.length} 份 PDF (${pdfLinks})`
+          : '本地文献目录 (papers/): 暂无 PDF（将自动检索 arXiv 在线文献）';
+
         if (!data.state) return;
 
         const st = data.state;
@@ -167,12 +441,28 @@
         const cards = st.paper_cards || [];
         document.getElementById('paper-count-chip').innerText = `${cards.length} 篇`;
         document.getElementById('paper-list').innerHTML = cards.length
-          ? '<ul>' + cards.map(c => `
-              <li>
-                <strong>${esc(c.title || 'Untitled')}</strong> (${esc(c.year ?? 'N/A')} · ${esc(c.source || '')})
-                ${c.summary ? `<p>${esc(c.summary)}</p>` : ''}
-              </li>
-            `).join('') + '</ul>'
+          ? '<ul>' + cards.map(c => {
+              const titleText = esc(c.title || 'Untitled');
+              const mainUrl = safeHref(c.url) || safeHref(c.pdf_url);
+              const pdfUrl = safeHref(c.pdf_url);
+              const titleHtml = mainUrl
+                ? `<a href="${esc(mainUrl)}" target="_blank" rel="noopener noreferrer"><strong>${titleText}</strong></a>`
+                : `<strong>${titleText}</strong>`;
+              const actionLinks = [];
+              if (safeHref(c.url)) {
+                actionLinks.push(`<a href="${esc(safeHref(c.url))}" target="_blank" rel="noopener noreferrer">原文链接</a>`);
+              }
+              if (pdfUrl && pdfUrl !== safeHref(c.url)) {
+                actionLinks.push(`<a href="${esc(pdfUrl)}" target="_blank" rel="noopener noreferrer">PDF 全文</a>`);
+              }
+              const linksSuffix = actionLinks.length ? ` · ${actionLinks.join(' · ')}` : '';
+              return `
+                <li>
+                  ${titleHtml} (${esc(c.year ?? 'N/A')} · ${esc(c.source || '')}${linksSuffix})
+                  ${c.summary ? `<p>${esc(c.summary)}</p>` : ''}
+                </li>
+              `;
+            }).join('') + '</ul>'
           : '等待 WelkinCatch 提取文献...';
 
         const artifacts = st.artifacts || [];
@@ -225,6 +515,39 @@
       }
     }
 
+    function applyTypography() {
+      const size = document.getElementById('typo-size').value;
+      const line = document.getElementById('typo-line').value;
+      const space = document.getElementById('typo-space').value;
+      const root = document.documentElement.style;
+      root.setProperty('--font-size', size);
+      root.setProperty('--line-height', line);
+      root.setProperty('--letter-spacing', space);
+      try {
+        localStorage.setItem('welkin_typo', JSON.stringify({ size, line, space }));
+      } catch (_) {}
+    }
+
+    function resetTypography() {
+      document.getElementById('typo-size').value = '15px';
+      document.getElementById('typo-line').value = '1.7';
+      document.getElementById('typo-space').value = '0.02em';
+      applyTypography();
+    }
+
+    function loadTypography() {
+      try {
+        const raw = localStorage.getItem('welkin_typo');
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (saved.size) document.getElementById('typo-size').value = saved.size;
+        if (saved.line) document.getElementById('typo-line').value = saved.line;
+        if (saved.space) document.getElementById('typo-space').value = saved.space;
+        applyTypography();
+      } catch (_) {}
+    }
+
+    loadTypography();
     fetchStatus();
   </script>
 </body>
