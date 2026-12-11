@@ -527,8 +527,20 @@ onUnmounted(() => {
                 </svg>
               </span>
               <div>
-                <div class="card-title">必须先启动 Docker 沙盒环境才可使用</div>
-                <div class="card-sub">{{ sandboxStatus.message }}</div>
+                <div class="card-title">
+                  {{
+                    sandboxStatus.docker_available
+                      ? (isPreparing ? 'Docker 已启动，正在构建新版沙盒镜像...' : 'Docker 已启动，需构建新版沙盒镜像')
+                      : '必须先启动 Docker 沙盒环境才可使用'
+                  }}
+                </div>
+                <div class="card-sub">
+                  {{
+                    isPreparing
+                      ? `正在拉取/安装依赖并构建 ${sandboxStatus.docker_image}，首次构建通常需要 1–3 分钟，请稍候...`
+                      : sandboxStatus.message
+                  }}
+                </div>
               </div>
             </div>
             <div class="top-actions">

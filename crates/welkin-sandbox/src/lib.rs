@@ -139,7 +139,7 @@ impl WelkinSandbox {
                     format!("Docker 沙盒已就绪（镜像 {}）", self.config.docker_image)
                 } else {
                     format!(
-                        "Docker 守护进程已启动，但沙盒镜像 {} 尚未构建，请点击“一键构建沙盒镜像”或在首次启动前构建",
+                        "Docker 守护进程已启动，但沙盒镜像 {} 尚未构建，请点击“构建沙盒镜像”按钮完成初始化",
                         self.config.docker_image
                     )
                 };
