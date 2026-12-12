@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { PaperCard, StatusResp, SubTask } from './types'
+import MathPanel from './MathPanel.vue'
 
-type TabId = 'overview' | 'papers' | 'artifacts' | 'report'
+type TabId = 'overview' | 'papers' | 'artifacts' | 'report' | 'math'
 
 const activeTab = ref<TabId>('overview')
 const promptInput = ref('对比小参数语言模型与大模型在科研文献信息提取中的准确率与延迟差异')
@@ -46,6 +47,8 @@ const pngArtifacts = computed(() =>
 
 const tabTitle = computed(() => {
   switch (activeTab.value) {
+    case 'math':
+      return 'Math · 命题证明'
     case 'overview':
       return '研究工作台'
     case 'papers':
@@ -391,6 +394,17 @@ onUnmounted(() => {
             </span>
             <span class="nav-badge">{{ traceLedger.length }}</span>
           </button>
+          <button type="button" class="nav-item" :class="{ active: activeTab === 'math' }"
+            :aria-current="activeTab === 'math' ? 'page' : undefined" @click="activeTab = 'math'">
+            <span class="nav-left">
+              <span class="nav-ico" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 6V4H6l7 8-7 8h12v-2" />
+                </svg>
+              </span>
+              <span>Math · 数学证明</span>
+            </span>
+          </button>
         </nav>
 
         <div class="rail-footer">
@@ -406,7 +420,7 @@ onUnmounted(() => {
                 <line x1="12" y1="16" x2="12.01" y2="16" />
               </svg>
             </span>
-            <span>{{ sandboxStatus?.ready ? 'Docker 沙盒已就绪' : 'Docker 沙盒未就绪' }}</span>
+            <span>{{ activeTab === 'math' ? '科研任务沙盒' : 'Docker 沙盒' }}{{ sandboxStatus?.ready ? '已就绪' : '未就绪' }}</span>
           </div>
           <div class="card-sub">
             {{ localPdfs.length ? `本地 PDF (${localPdfs.length})` : '暂无本地 PDF · 使用 arXiv 接口' }}
@@ -436,7 +450,8 @@ onUnmounted(() => {
         <header class="top-bar">
           <div>
             <h1 class="page-title">{{ tabTitle }}</h1>
-            <div class="top-meta">
+            <div v-if="activeTab === 'math'" class="top-meta">在独立 Docker 沙盒内检查形式证明</div>
+            <div v-else class="top-meta">
               <span>任务: {{ state?.task_id ?? 'IDLE' }}</span>
               <span>·</span>
               <span>
@@ -451,6 +466,7 @@ onUnmounted(() => {
 
           <div class="top-actions">
             <button
+              v-if="activeTab !== 'math'"
               type="button"
               class="lg-btn-clear lg-rim has-ico"
               @pointermove="onPointerGlow"
@@ -517,7 +533,7 @@ onUnmounted(() => {
 
         <main class="content-scroll">
           <!-- Mandatory Docker Sandbox Preflight Gate -->
-          <section v-if="sandboxStatus && !sandboxStatus.ready" class="gate-card" aria-label="沙盒前置门禁">
+          <section v-if="activeTab !== 'math' && sandboxStatus && !sandboxStatus.ready" class="gate-card" aria-label="沙盒前置门禁">
             <div class="card-title-row">
               <span class="card-ico" style="color: var(--amber)" aria-hidden="true">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -573,7 +589,7 @@ onUnmounted(() => {
           </section>
 
           <!-- Human-in-Loop Approval Banner -->
-          <section v-if="statusData?.paused_reason" class="approval-card" aria-label="人工审批门控">
+          <section v-if="activeTab !== 'math' && statusData?.paused_reason" class="approval-card" aria-label="人工审批门控">
             <div class="card-title-row">
               <span class="card-ico" style="color: var(--emerald)" aria-hidden="true">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -602,6 +618,7 @@ onUnmounted(() => {
           <!-- Fluid Tab Stack -->
           <Transition name="fluid-pane" mode="out-in">
             <div :key="activeTab" class="pane-stack">
+              <MathPanel v-if="activeTab === 'math'" />
               <!-- Z1.5 Hero Prompt & Progress Lens (Shown on Overview) -->
               <section v-if="activeTab === 'overview'" class="lens-hero" aria-label="研究课题启动">
             <div class="hero-grid">

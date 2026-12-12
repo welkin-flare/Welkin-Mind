@@ -121,3 +121,15 @@ cd frontend; npm run dev             # 访问 http://localhost:5173
 | 沙盒摘图报错“未获取到可摘取图像的论文 PDF” | 本地 `papers/` 无匹配 PDF 且在线下载 arXiv PDF 失败 | 检查当前网络/代理能否访问 `arxiv.org`，或将目标论文 PDF 放入 `papers/` 目录 |
 | Windows 下 `cargo test` 报 `linker link.exe not found` | 终端未加载 MSVC 构建环境变量 | 使用“Developer Command Prompt for VS 2022”或先执行 `vcvars64.bat` 后再编译 |
 | 本地 PDF 解析提示缺失依赖 | 命中了 `WindowsApps\python.exe` 或 Python 环境缺少 `pdfplumber` | 设置 `WELKIN_PYTHON` 指向已安装 `pdfplumber` 的 Conda/Python 解释器 |
+
+## Math 模块维护
+
+Lean 固定为 4.24.0，工具链、架构和发行包 SHA-256 在 `scripts/setup-lean.py` 中维护。修改版本时同步更新镜像标签、编辑器版本提示和文档。使用 `python scripts/setup-lean.py` 构建镜像并在无网络容器内运行算术自检。升级后还应从 Math 页验证三个示例，并确认把 `1 + 1 = 2` 改成 `1 + 1 = 3` 后返回 Lean 的错误。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/skills` | 读取并验证已启用的技能，默认读取 `skills/catalog.json`，可用 `WELKIN_SKILLS_DIR` 指向独立仓库 |
+| `POST /api/math/suggest` | 接收 `goal` 和可选的 `skill_id`，调用原有 Ollama 客户端生成 `proof` 草稿 |
+| `POST /api/math/verify` | 接收 `goal`、`proof`，返回 `verified`、`diagnostics`；Lean 拒绝证明时返回 HTTP 200 和 `verified: false` |
+
+输入范围在 `welkin-orchestrator/src/math.rs` 定义。通过校验的命题包装成一个显式要求类型为 Prop 的定理，自动隐式变量关闭。验证器仅放行列出的证明策略。HTTP 422 表示输入超出支持范围，429 表示并发已满，503 表示容器或运行环境未完成检查。源码通过标准输入送进只读、无网络、无宿主机挂载的非特权容器。单次验证最多使用一个 CPU、768 MiB 内存和 60 秒，支持通过 `WELKIN_SANDBOX_TIMEOUT_SECS` 缩短时限。Math 使用独立镜像，可独立于论文实验沙盒初始化。

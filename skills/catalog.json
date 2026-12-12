@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "skills": [
+    {
+      "id": "nat-equality",
+      "version": "1.0.0",
+      "enabled": true,
+      "title": "自然数等式",
+      "instructions": "先检查两边能否按定义化简为同一个自然数。能化简时用 rfl，含变量的线性等式可尝试 omega。",
+      "goal": "(1 : Nat) + 1 = 2",
+      "proof": "rfl"
+    },
+    {
+      "id": "implication",
+      "version": "1.0.0",
+      "enabled": true,
+      "title": "蕴含与假设",
+      "instructions": "用 intro 引入命题及假设。若目标与已有假设相同，用 exact 引用该假设。",
+      "goal": "∀ P : Prop, P → P",
+      "proof": "intro P h\nexact h"
+    },
+    {
+      "id": "linear-order",
+      "version": "1.0.0",
+      "enabled": true,
+      "title": "线性不等式",
+      "instructions": "先引入量词绑定的变量，再用 omega 处理自然数或整数上的线性算术。",
+      "goal": "∀ n : Nat, n < n + 1",
+      "proof": "intro n\nomega"
+    }
+  ]
+}

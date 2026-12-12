@@ -74,3 +74,16 @@ export interface StatusResp {
   sandbox_status: SandboxDiagnostics | null
   local_pdfs: string[]
 }
+export interface MathSkill {
+  id: string
+  title: string
+  version: string
+  instructions: string
+  goal: string
+  proof: string
+}
+
+export interface ProofResult {
+  verified: boolean
+  diagnostics: string
+}

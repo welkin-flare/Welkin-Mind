@@ -1,3 +1,5 @@
+mod math;
+
 use anyhow::Result;
 use axum::{
     extract::State,
@@ -75,6 +77,9 @@ async fn main() -> Result<()> {
     }));
 
     let api_router = Router::new()
+        .route("/api/math/verify", post(math::verify))
+        .route("/api/math/suggest", post(math::suggest))
+        .route("/api/skills", get(math::skills))
         .route("/api/start", post(api_start))
         .route("/api/approve", post(api_approve))
         .route("/api/status", get(api_status))
